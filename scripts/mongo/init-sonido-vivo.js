@@ -154,11 +154,11 @@ targetDb.productos.createIndex(
 
 targetDb.productos.createIndex(
   { 'especificaciones.tipo': 1 },
-  { name: 'idx_espec_tipo' }
+  { name: 'idx_espec_tipo', sparse: true }
 );
 
 // 3. Seed initial products if collection is empty
-const count = targetDb.productos.countDocuments();
+const count = targetDb.productos.countDocuments({});
 if (count === 0) {
   print('[MongoDB Init] Seeding baseline inventory...');
   targetDb.productos.insertMany([

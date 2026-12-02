@@ -23,10 +23,14 @@ import cl.duoc.sonidovivo.application.port.in.DashboardUseCase.BatchPriceAdjustm
 import cl.duoc.sonidovivo.application.port.in.OracleIntegrationUseCase;
 import cl.duoc.sonidovivo.application.port.in.ProductUseCase;
 import cl.duoc.sonidovivo.application.port.in.ProductUseCase.CreateProductCommand;
+import cl.duoc.sonidovivo.application.port.in.ReceiptQueryUseCase;
+import cl.duoc.sonidovivo.application.port.in.UserManagementUseCase;
 import cl.duoc.sonidovivo.domain.exception.CustomerNotFoundException;
 import cl.duoc.sonidovivo.domain.exception.DuplicateProductCodeException;
+import cl.duoc.sonidovivo.domain.exception.DuplicateUserException;
 import cl.duoc.sonidovivo.domain.exception.InsufficientStockException;
 import cl.duoc.sonidovivo.domain.exception.ProductNotFoundException;
+import cl.duoc.sonidovivo.domain.exception.UserNotFoundException;
 import cl.duoc.sonidovivo.domain.model.Category;
 import cl.duoc.sonidovivo.domain.model.CategoryMetric;
 import cl.duoc.sonidovivo.domain.model.Customer;
@@ -41,10 +45,13 @@ import cl.duoc.sonidovivo.domain.model.Review;
 import cl.duoc.sonidovivo.domain.model.SaleCommand;
 import cl.duoc.sonidovivo.domain.model.SaleResult;
 import cl.duoc.sonidovivo.domain.model.StockQuantity;
+import cl.duoc.sonidovivo.domain.model.UserAccount;
+import cl.duoc.sonidovivo.domain.model.UserRole;
 import cl.duoc.sonidovivo.infrastructure.config.CorsConfig;
 import cl.duoc.sonidovivo.infrastructure.config.JwtAuthenticationFilter;
 import cl.duoc.sonidovivo.infrastructure.config.JwtService;
 import cl.duoc.sonidovivo.infrastructure.config.SecurityConfig;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
@@ -90,11 +97,23 @@ class AdminApiWebTest {
     private DashboardUseCase dashboardUseCase;
     @MockitoBean
     private OracleIntegrationUseCase oracleIntegrationUseCase;
+    @MockitoBean
+    private ReceiptQueryUseCase receiptQueryUseCase;
+    @MockitoBean
+    private UserManagementUseCase userManagementUseCase;
 
     // ---------------------------------------------------------------- helpers
 
     private String adminToken() {
         return jwtService.generateToken("admin", List.of(new SimpleGrantedAuthority("ROLE_ADMIN")));
+    }
+
+    private String vendedorToken() {
+        return jwtService.generateToken("vendedor", List.of(new SimpleGrantedAuthority("ROLE_VENDEDOR")));
+    }
+
+    private String clienteToken() {
+        return jwtService.generateToken("usuario", List.of(new SimpleGrantedAuthority("ROLE_CLIENTE")));
     }
 
     private String bearer() {
@@ -117,6 +136,18 @@ class AdminApiWebTest {
         return Customer.reconstitute(
                 "7", "12.345.678-5", "Ana", "Perez",
                 EmailAddress.of("ana@correo.cl"), "+56911112222", "Santiago", "Metropolitana"
+        );
+    }
+
+    private static UserAccount sampleUser(Long id, String username, UserRole role, boolean active) {
+        return UserAccount.reconstitute(
+                id,
+                username,
+                "$2a$10$hashshouldneverbeleaked",
+                role,
+                EmailAddress.of(username + "@sonidovivo.cl"),
+                role == UserRole.CLIENTE ? "1" : null,
+                active
         );
     }
 
@@ -713,5 +744,430 @@ class AdminApiWebTest {
                 .andExpect(jsonPath("$.error").exists())
                 .andExpect(jsonPath("$.message").exists())
                 .andExpect(jsonPath("$.path").value("/api/v1/admin/products/G-XXX-NONE-99"));
+    }
+
+    // ============================================================ Multi-Role & Public / Store Access Tests
+
+    @Test
+    void publicProductsEndpointsAreAccessibleWithoutAuthenticationAndDefaultToActivo() throws Exception {
+        when(productUseCase.listProductsPaged(eq(0), eq(50), isNull(), eq(ProductStatus.ACTIVO)))
+                .thenReturn(List.of(sampleProduct()));
+        when(productUseCase.listProductsPaged(eq(0), eq(50), isNull(), eq(ProductStatus.AGOTADO)))
+                .thenReturn(List.of());
+        when(productUseCase.getProductByCode(ProductCode.of(VALID_CODE)))
+                .thenReturn(sampleProduct());
+
+        mvc.perform(get("/api/v1/public/products"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].codigo").value(VALID_CODE));
+        verify(productUseCase).listProductsPaged(0, 50, null, ProductStatus.ACTIVO);
+
+        mvc.perform(get("/api/v1/public/products").param("estado", "AGOTADO"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$").isEmpty());
+        verify(productUseCase).listProductsPaged(0, 50, null, ProductStatus.AGOTADO);
+
+        mvc.perform(get("/api/v1/public/products/" + VALID_CODE))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.codigo").value(VALID_CODE));
+    }
+
+    @Test
+    void catalogV2EndpointsArePublicAndSupportPaginationCategoryAndQuery() throws Exception {
+        when(productUseCase.searchCatalogPaged(eq(0), eq(20), isNull(), eq(ProductStatus.ACTIVO), isNull()))
+                .thenReturn(List.of(sampleProduct()));
+        when(productUseCase.searchCatalogPaged(eq(1), eq(10), eq(Category.CUERDAS), eq(ProductStatus.ACTIVO), eq("strat")))
+                .thenReturn(List.of(sampleProduct()));
+        when(productUseCase.getProductByCode(ProductCode.of(VALID_CODE)))
+                .thenReturn(sampleProduct());
+        when(productUseCase.getProductByCode(ProductCode.of("G-XXX-NONE-99")))
+                .thenThrow(new ProductNotFoundException("Product not found with code: G-XXX-NONE-99"));
+
+        mvc.perform(get("/api/v2/productos"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].codigo").value(VALID_CODE));
+        verify(productUseCase).searchCatalogPaged(0, 20, null, ProductStatus.ACTIVO, null);
+
+        mvc.perform(get("/api/v2/productos")
+                        .param("page", "1")
+                        .param("size", "10")
+                        .param("categoria", "Cuerdas")
+                        .param("q", "strat"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].codigo").value(VALID_CODE));
+        verify(productUseCase).searchCatalogPaged(1, 10, Category.CUERDAS, ProductStatus.ACTIVO, "strat");
+
+        mvc.perform(get("/api/v2/productos").param("categoria", "Invalida"))
+                .andExpect(status().isBadRequest());
+
+        mvc.perform(get("/api/v2/productos/" + VALID_CODE))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.codigo").value(VALID_CODE));
+
+        mvc.perform(get("/api/v2/productos/G-XXX-NONE-99"))
+                .andExpect(status().isNotFound());
+
+        mvc.perform(get("/api/v2/productos/not-a-code"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void vendedorCanOnlyReadProductsAndReceives403OnAllMutations() throws Exception {
+        when(productUseCase.listProductsPaged(eq(0), eq(10), isNull(), isNull()))
+                .thenReturn(List.of(sampleProduct()));
+        when(productUseCase.searchProducts(any(), any(), any()))
+                .thenReturn(List.of(sampleProduct()));
+        when(productUseCase.getProductByCode(ProductCode.of(VALID_CODE)))
+                .thenReturn(sampleProduct());
+
+        // Allowed: GET products list, search, and detail
+        mvc.perform(get("/api/v1/admin/products")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken()))
+                .andExpect(status().isOk());
+
+        mvc.perform(get("/api/v1/admin/products/search")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .param("q", "strat"))
+                .andExpect(status().isOk());
+
+        mvc.perform(get("/api/v1/admin/products/" + VALID_CODE)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken()))
+                .andExpect(status().isOk());
+
+        // Forbidden: PATCH/POST stock
+        mvc.perform(patch("/api/v1/admin/products/" + VALID_CODE + "/stock")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"delta\":2,\"motivo\":\"INGRESO_PROVEEDOR\"}"))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(post("/api/v1/admin/products/" + VALID_CODE + "/stock")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"delta\":2,\"motivo\":\"INGRESO_PROVEEDOR\"}"))
+                .andExpect(status().isForbidden());
+
+        // Forbidden: POST, PUT, PATCH status, DELETE, reviews on products
+        mvc.perform(post("/api/v1/admin/products")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(PRODUCT_JSON))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(put("/api/v1/admin/products/" + VALID_CODE)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"nombre\":\"Fender Stratocaster\",\"categoria\":\"Cuerdas\",\"precioClp\":899990,\"stockDisponible\":5}"))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(patch("/api/v1/admin/products/" + VALID_CODE + "/status")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"estado\":\"AGOTADO\"}"))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(delete("/api/v1/admin/products/" + VALID_CODE)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken()))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(post("/api/v1/admin/products/" + VALID_CODE + "/reviews")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"cliente\":\"Vendedor\",\"calificacion\":5,\"comentario\":\"Test\"}"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void vendedorReceives403OnCustomersOperationsAndStoreMutations() throws Exception {
+        // Forbidden: GET/POST/PUT customers
+        mvc.perform(get("/api/v1/admin/customers")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken()))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(get("/api/v1/admin/customers/7")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken()))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(post("/api/v1/admin/customers")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(CUSTOMER_JSON))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(put("/api/v1/admin/customers/7")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(CUSTOMER_JSON))
+                .andExpect(status().isForbidden());
+
+        // Forbidden: POS sales, discount, liquidations
+        mvc.perform(post("/api/v1/admin/operations/sales")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"customerId\":\"1\",\"productCode\":\"G-FND-STRAT-01\",\"quantity\":1,\"unitPriceClp\":500000}"))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(get("/api/v1/admin/operations/discount")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .param("customerId", "1")
+                        .param("grossAmountClp", "500000"))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(post("/api/v1/admin/operations/liquidations")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken()))
+                .andExpect(status().isForbidden());
+
+        // Forbidden: Store sales and reviews
+        mvc.perform(post("/api/v1/store/sales")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"customerId\":\"1\",\"productCode\":\"G-FND-STRAT-01\",\"quantity\":1,\"unitPriceClp\":500000}"))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(post("/api/v1/store/reviews/" + VALID_CODE)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"cliente\":\"Vendedor\",\"calificacion\":5,\"comentario\":\"Test\"}"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void vendedorCannotAccessDashboardMetricsOrPriceAdjustments() throws Exception {
+        mvc.perform(get("/api/v1/admin/dashboard/metrics")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken()))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(post("/api/v1/admin/operations/price-adjustment")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"porcentaje\":10.0}"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void clienteCannotAccessAdminEndpoints() throws Exception {
+        mvc.perform(get("/api/v1/admin/products")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + clienteToken()))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(get("/api/v1/admin/customers")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + clienteToken()))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void clienteCanRegisterSaleOnStoreEndpoint() throws Exception {
+        when(oracleIntegrationUseCase.registerSale(any(SaleCommand.class)))
+                .thenReturn(new SaleResult("BOL-9001", "7", ProductCode.of(VALID_CODE), 1, 899_990L, 0L, 899_990L, Instant.now()));
+
+        String saleJson = "{\"customerId\":\"7\",\"productCode\":\"G-FND-STRAT-01\",\"quantity\":1,\"unitPriceClp\":899990}";
+
+        mvc.perform(post("/api/v1/store/sales")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + clienteToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(saleJson))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.saleReference").value("BOL-9001"))
+                .andExpect(jsonPath("$.netTotalClp").value(899_990L));
+    }
+
+    // ============================================================ T13: Dashboard Metrics Export
+
+    @Test
+    void exportMetricsUnauthenticatedReturns401() throws Exception {
+        mvc.perform(get("/api/v1/admin/dashboard/export"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.status").value(401));
+    }
+
+    @Test
+    void exportMetricsForbiddenForVendedorAndCliente() throws Exception {
+        mvc.perform(get("/api/v1/admin/dashboard/export")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + vendedorToken()))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(get("/api/v1/admin/dashboard/export")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + clienteToken()))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void exportMetricsDefaultCsvReturns200WithContentHeadersAndBody() throws Exception {
+        when(dashboardUseCase.getInventoryMetrics()).thenReturn(
+                DashboardMetrics.fromCategories(List.of(new CategoryMetric("Cuerdas", 10, 5_000_000L, 500_000.0))));
+
+        mvc.perform(get("/api/v1/admin/dashboard/export")
+                        .header(HttpHeaders.AUTHORIZATION, bearer()))
+                .andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.CONTENT_TYPE, "text/csv;charset=UTF-8"))
+                .andExpect(header().string(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"sonidovivo-metrics.csv\""))
+                .andExpect(result -> {
+                    byte[] content = result.getResponse().getContentAsByteArray();
+                    assertThat(content).startsWith((byte) 0xEF, (byte) 0xBB, (byte) 0xBF);
+                    String str = result.getResponse().getContentAsString(StandardCharsets.UTF_8);
+                    assertThat(str).contains("category,total_units,total_value_clp,average_price_clp");
+                    assertThat(str).contains("Cuerdas,10,5000000,500000.0");
+                });
+    }
+
+    @Test
+    void exportMetricsPdfReturns200WithContentHeadersAndBinary() throws Exception {
+        when(dashboardUseCase.getInventoryMetrics()).thenReturn(
+                DashboardMetrics.fromCategories(List.of(new CategoryMetric("Cuerdas", 10, 5_000_000L, 500_000.0))));
+
+        mvc.perform(get("/api/v1/admin/dashboard/export")
+                        .header(HttpHeaders.AUTHORIZATION, bearer())
+                        .param("format", "pdf"))
+                .andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_PDF_VALUE))
+                .andExpect(header().string(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"sonidovivo-metrics.pdf\""))
+                .andExpect(result -> {
+                    byte[] content = result.getResponse().getContentAsByteArray();
+                    String str = new String(content, StandardCharsets.US_ASCII);
+                    assertThat(str).startsWith("%PDF-1.4");
+                    assertThat(str.trim()).endsWith("%%EOF");
+                    assertThat(str).contains("Sonido Vivo - Inventory & Sales Metrics Report");
+                });
+    }
+
+    @Test
+    void exportMetricsJsonReturns200WithContentHeadersAndDto() throws Exception {
+        when(dashboardUseCase.getInventoryMetrics()).thenReturn(
+                DashboardMetrics.fromCategories(List.of(new CategoryMetric("Cuerdas", 10, 5_000_000L, 500_000.0))));
+
+        mvc.perform(get("/api/v1/admin/dashboard/export")
+                        .header(HttpHeaders.AUTHORIZATION, bearer())
+                        .param("format", "json"))
+                .andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE))
+                .andExpect(header().string(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"sonidovivo-metrics.json\""))
+                .andExpect(jsonPath("$.format").value("json"))
+                .andExpect(jsonPath("$.generatedAt").isNotEmpty())
+                .andExpect(jsonPath("$.kpis.capitalTotalEnBodega").value(5_000_000))
+                .andExpect(jsonPath("$.desglosePorCategoria[0].categoria").value("Cuerdas"));
+    }
+
+    @Test
+    void exportMetricsUnsupportedFormatReturns400() throws Exception {
+        mvc.perform(get("/api/v1/admin/dashboard/export")
+                        .header(HttpHeaders.AUTHORIZATION, bearer())
+                        .param("format", "xml"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.message").value("Unsupported export format: xml. Supported formats: csv, pdf, json"));
+    }
+
+    // ============================================================ EA3-BE-01: Register & Admin Users CRUD
+
+    @Test
+    void publicRegisterCreatesClienteAccountAndReturnsJwt() throws Exception {
+        UserAccount created = sampleUser(4L, "musico", UserRole.CLIENTE, true);
+        when(userManagementUseCase.registerCustomerUser(any())).thenReturn(created);
+
+        mvc.perform(post("/api/v1/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"username\":\"musico\",\"email\":\"musico@sonidovivo.cl\",\"password\":\"secreto123\"}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.token").isNotEmpty())
+                .andExpect(jsonPath("$.tokenType").value("Bearer"))
+                .andExpect(jsonPath("$.username").value("musico"))
+                .andExpect(jsonPath("$.roles[0]").value("ROLE_CLIENTE"));
+    }
+
+    @Test
+    void publicRegisterValidationAndDuplicateHandling() throws Exception {
+        mvc.perform(post("/api/v1/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"username\":\"x\",\"email\":\"bad-email\",\"password\":\"123\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.fieldErrors.username").exists())
+                .andExpect(jsonPath("$.fieldErrors.email").exists())
+                .andExpect(jsonPath("$.fieldErrors.password").exists());
+
+        when(userManagementUseCase.registerCustomerUser(any()))
+                .thenThrow(new DuplicateUserException("Username already exists: musico"));
+
+        mvc.perform(post("/api/v1/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"username\":\"musico\",\"email\":\"musico@sonidovivo.cl\",\"password\":\"secreto123\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.status").value(409));
+    }
+
+    @Test
+    void adminUsersCrudWorksAndNeverExposesPasswordHashes() throws Exception {
+        UserAccount adminUser = sampleUser(1L, "admin", UserRole.ADMIN, true);
+        UserAccount newVendor = sampleUser(4L, "vend2", UserRole.VENDEDOR, true);
+        UserAccount updatedVendor = sampleUser(4L, "vend2", UserRole.ADMIN, false);
+
+        when(userManagementUseCase.listUsers()).thenReturn(List.of(adminUser, newVendor));
+        when(userManagementUseCase.getUserById(4L)).thenReturn(newVendor);
+        when(userManagementUseCase.getUserById(99L))
+                .thenThrow(new UserNotFoundException("User not found with id: 99"));
+        when(userManagementUseCase.createUser(any())).thenReturn(newVendor);
+        when(userManagementUseCase.updateUser(eq(4L), any())).thenReturn(updatedVendor);
+        when(userManagementUseCase.changeActiveStatus(4L, false)).thenReturn(updatedVendor);
+
+        mvc.perform(get("/api/v1/admin/users").header(HttpHeaders.AUTHORIZATION, bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].username").value("admin"))
+                .andExpect(jsonPath("$[0].password").doesNotExist())
+                .andExpect(jsonPath("$[1].role").value("ROLE_VENDEDOR"));
+
+        mvc.perform(get("/api/v1/admin/users/4").header(HttpHeaders.AUTHORIZATION, bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.username").value("vend2"));
+
+        mvc.perform(get("/api/v1/admin/users/99").header(HttpHeaders.AUTHORIZATION, bearer()))
+                .andExpect(status().isNotFound());
+
+        mvc.perform(post("/api/v1/admin/users")
+                        .header(HttpHeaders.AUTHORIZATION, bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"username":"vend2","email":"vend2@sonidovivo.cl","password":"clave123","role":"ROLE_VENDEDOR"}"""))
+                .andExpect(status().isCreated())
+                .andExpect(header().string(HttpHeaders.LOCATION, "/api/v1/admin/users/4"))
+                .andExpect(jsonPath("$.role").value("ROLE_VENDEDOR"))
+                .andExpect(jsonPath("$.password").doesNotExist());
+
+        mvc.perform(put("/api/v1/admin/users/4")
+                        .header(HttpHeaders.AUTHORIZATION, bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"role\":\"ROLE_ADMIN\",\"email\":\"vend2@sonidovivo.cl\",\"activo\":false}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.role").value("ROLE_ADMIN"))
+                .andExpect(jsonPath("$.activo").value(false));
+
+        mvc.perform(patch("/api/v1/admin/users/4/status")
+                        .header(HttpHeaders.AUTHORIZATION, bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"activo\":false}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.activo").value(false));
+
+        mvc.perform(delete("/api/v1/admin/users/4").header(HttpHeaders.AUTHORIZATION, bearer()))
+                .andExpect(status().isNoContent());
+        verify(userManagementUseCase).deactivateUser(4L);
+    }
+
+    @Test
+    void nonAdminCannotAccessAdminUsersEndpoints() throws Exception {
+        for (String token : List.of(vendedorToken(), clienteToken())) {
+            mvc.perform(get("/api/v1/admin/users")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
+                    .andExpect(status().isForbidden());
+
+            mvc.perform(post("/api/v1/admin/users")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"username":"vend2","email":"vend2@sonidovivo.cl","password":"clave123","role":"VENDEDOR"}"""))
+                    .andExpect(status().isForbidden());
+
+            mvc.perform(delete("/api/v1/admin/users/4")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
+                    .andExpect(status().isForbidden());
+        }
     }
 }
